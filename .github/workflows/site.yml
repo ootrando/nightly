@@ -1,0 +1,101 @@
+name: site
+
+on:
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Build even when the nightly branch has not moved since the last deploy
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: site
+  cancel-in-progress: false
+
+env:
+  SOURCE: ootrando/ootrr
+  BRANCH: nightly
+  CARGO_TERM_COLOR: always
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.p.outputs.build }}
+      sha: ${{ steps.p.outputs.sha }}
+    steps:
+      - id: p
+        env:
+          FORCE: ${{ inputs.force }}
+          SITE: https://ootrando.github.io/nightly/built-from.txt
+        run: |
+          sha="$(git ls-remote "https://github.com/${SOURCE}" "refs/heads/${BRANCH}" | cut -f1)"
+          if [ -z "$sha" ]; then
+            echo "${SOURCE} has no ${BRANCH} branch" >&2
+            exit 1
+          fi
+          live="$(curl -fsSL "$SITE" 2>/dev/null | tr -d '[:space:]' || true)"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          if [ "$live" = "$sha" ] && [ "$FORCE" != "true" ]; then
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            echo "The site already shows ${sha:0:10}, nothing to do." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo "build=true" >> "$GITHUB_OUTPUT"
+          echo "Building ${sha:0:10} of ${SOURCE} ${BRANCH} (the site shows ${live:-nothing yet})." >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE }}
+          ref: ${{ needs.plan.outputs.sha }}
+      - run: rustup toolchain install stable --profile minimal --target wasm32-wasip1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Nightly version
+        env:
+          SHA: ${{ needs.plan.outputs.sha }}
+        run: |
+          base="$(python3 -I tools/nightly_version.py next "$(date -u +%Y%m%d)")"
+          version="${base}.g${SHA:0:7}"
+          python3 -I tools/nightly_version.py set "$version"
+          echo "Version $version" >> "$GITHUB_STEP_SUMMARY"
+      - name: Build
+        run: |
+          export RUSTFLAGS="--remap-path-prefix=$HOME=user --remap-path-prefix=$GITHUB_WORKSPACE=ootrr"
+          cargo build --release --locked -p ootrr --target wasm32-wasip1
+      - name: Audit
+        run: python3 -I tools/audit.py target/wasm32-wasip1/release/ootrr.wasm
+      - name: Site
+        env:
+          SHA: ${{ needs.plan.outputs.sha }}
+        run: |
+          node site/make.mjs
+          echo "$SHA" > site/dist/built-from.txt
+          touch site/dist/.nojekyll
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site/dist
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.d.outputs.page_url }}
+    steps:
+      - id: d
+        uses: actions/deploy-pages@v4
